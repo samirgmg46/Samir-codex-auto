@@ -276,7 +276,7 @@ def scheduled_worker():
 @app.get('/')
 def home(): return send_from_directory(ROOT, 'index.html')
 @app.get('/api/health')
-def health(): return jsonify(ok=True, service='SAMIR LIKE BOT')
+def health(): return jsonify(ok=True, service='SAMIR LIKE BOT', database='postgresql' if DATABASE_URL else 'sqlite')
 @app.post('/api/login')
 def api_login():
     body = request.get_json(silent=True) or {}
