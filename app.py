@@ -4,29 +4,122 @@ from pathlib import Path
 from flask import Flask, request, jsonify, session, send_from_directory
 
 ROOT = Path(__file__).resolve().parent
-# Vercel serverless functions have a read-only deployment filesystem.
-# /tmp is writable but ephemeral; use a persistent database service for production.
 DB_PATH = Path('/tmp/likes_bot.db') if os.getenv('VERCEL') else ROOT / 'likes_bot.db'
 API_BASE = os.getenv('LIKE_API_BASE', 'https://www.silent-codex-api.shop').rstrip('/')
 API_KEY = os.getenv('LIKE_API_KEY', 'ZESTY')
 ADMIN_USERNAME = os.getenv('ADMIN_USERNAME', 'SAMIR')
 ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', 'SAMIR')
 ADMIN_UID = os.getenv('ADMIN_UID', '3180550250')
-# Keep sessions stable across Vercel serverless instances. Set SESSION_SECRET in Vercel for best security.
 SECRET_KEY = os.getenv('SESSION_SECRET') or hashlib.sha256(('SAMIR-LIKE-BOT:' + ADMIN_PASSWORD).encode()).hexdigest()
 app = Flask(__name__, static_folder=None)
 app.secret_key = SECRET_KEY
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=False, PERMANENT_SESSION_LIFETIME=86400)
-
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
+                  SESSION_COOKIE_SECURE=bool(os.getenv('VERCEL')), PERMANENT_SESSION_LIFETIME=86400)
 _db_lock = threading.RLock()
 _batch_lock = threading.Lock()
 
+# Neon PostgreSQL is used when DATABASE_URL is configured. SQLite remains the
+# local/Termux fallback. The adapter keeps the existing route code compatible.
+DATABASE_URL = os.getenv('DATABASE_URL', '').strip()
+
+if DATABASE_URL:
+    import psycopg
+    from psycopg.rows import dict_row
+    from psycopg.errors import UniqueViolation
+
+    class PGConnection:
+        def __init__(self, url):
+            self.conn = psycopg.connect(url, row_factory=dict_row, connect_timeout=10)
+        def __enter__(self):
+            return self
+        def __exit__(self, exc_type, exc, tb):
+            try:
+                self.conn.__exit__(exc_type, exc, tb)
+            finally:
+                self.conn.close()
+        def close(self):
+            self.conn.close()
+        def execute(self, sql, params=()):
+            statement = sql.strip()
+            if statement.upper() == 'BEGIN IMMEDIATE':
+                # PostgreSQL transactions begin automatically on the next statement.
+                return self.conn.execute('SELECT 1')
+            statement = statement.replace('rowid', 'id')
+            if statement.upper().startswith('INSERT OR IGNORE INTO'):
+                statement = statement.replace('INSERT OR IGNORE INTO', 'INSERT INTO', 1)
+                if 'ON CONFLICT' not in statement.upper():
+                    statement += ' ON CONFLICT DO NOTHING'
+            statement = statement.replace('?', '%s')
+            try:
+                return self.conn.execute(statement, params)
+            except UniqueViolation as exc:
+                raise sqlite3.IntegrityError(str(exc)) from exc
+        def executescript(self, script):
+            cursor = None
+            for statement in script.split(';'):
+                if statement.strip():
+                    cursor = self.execute(statement)
+            return cursor
+
+
 def db():
+    if DATABASE_URL:
+        return PGConnection(DATABASE_URL)
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
 
 def init_db():
+    if DATABASE_URL:
+        with _db_lock, db() as c:
+            c.executescript('''
+            CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, role TEXT NOT NULL DEFAULT 'user');
+            CREATE TABLE IF NOT EXISTS accounts(id BIGSERIAL PRIMARY KEY, username TEXT NOT NULL, uid TEXT NOT NULL, UNIQUE(username, uid));
+            CREATE TABLE IF NOT EXISTS results(username TEXT NOT NULL, uid TEXT NOT NULL, sent_at BIGINT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(username, uid));
+            CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            ''')
+        # Migrate the bundled SQLite database once, retaining all existing accounts/results.
+        with db() as c:
+            c.execute("SELECT pg_advisory_xact_lock(hashtext('samir-like-bot-migration-v1'))")
+            marker = c.execute("SELECT value FROM settings WHERE key='sqlite_imported_v1'").fetchone()
+            if not marker:
+                source = ROOT / 'likes_bot.db'
+                if source.exists():
+                    old_db = sqlite3.connect(source)
+                    old_db.row_factory = sqlite3.Row
+                    try:
+                        for r in old_db.execute('SELECT username,password_hash,active,role FROM users'):
+                            c.execute('INSERT INTO users(username,password_hash,active,role) VALUES(%s,%s,%s,%s) ON CONFLICT(username) DO NOTHING',
+                                      (r['username'], r['password_hash'], r['active'], r['role']))
+                        for r in old_db.execute('SELECT username,uid FROM accounts ORDER BY rowid'):
+                            c.execute('INSERT INTO accounts(username,uid) VALUES(%s,%s) ON CONFLICT(username,uid) DO NOTHING',
+                                      (r['username'], r['uid']))
+                        for r in old_db.execute('SELECT username,uid,sent_at,payload FROM results'):
+                            c.execute('INSERT INTO results(username,uid,sent_at,payload) VALUES(%s,%s,%s,%s) ON CONFLICT(username,uid) DO NOTHING',
+                                      (r['username'], r['uid'], r['sent_at'], r['payload']))
+                        for r in old_db.execute('SELECT key,value FROM settings'):
+                            c.execute('INSERT INTO settings(key,value) VALUES(%s,%s) ON CONFLICT(key) DO NOTHING',
+                                      (r['key'], r['value']))
+                    finally:
+                        old_db.close()
+                c.execute("INSERT INTO settings(key,value) VALUES('sqlite_imported_v1','1') ON CONFLICT(key) DO NOTHING")
+        with db() as c:
+            if ADMIN_PASSWORD:
+                c.execute("INSERT INTO users(username,password_hash,active,role) VALUES(%s,%s,1,'admin') ON CONFLICT(username) DO NOTHING",
+                          (ADMIN_USERNAME, hash_password(secrets.token_urlsafe(32))))
+            marker = c.execute("SELECT value FROM settings WHERE key='accounts_txt_imported'").fetchone()
+            if not marker:
+                account_file = ROOT / 'accounts.txt'
+                if account_file.exists():
+                    for line in account_file.read_text(encoding='utf-8').splitlines():
+                        for uid in line.split('#', 1)[0].split(','):
+                            uid = uid.strip()
+                            if uid.isdigit():
+                                c.execute('INSERT INTO accounts(username,uid) VALUES(%s,%s) ON CONFLICT(username,uid) DO NOTHING',
+                                          (ADMIN_USERNAME, uid))
+                c.execute("INSERT INTO settings(key,value) VALUES('accounts_txt_imported','1') ON CONFLICT(key) DO NOTHING")
+        return
+
     with _db_lock, db() as c:
         c.executescript('''
         CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, role TEXT NOT NULL DEFAULT 'user');
@@ -219,7 +312,7 @@ def add_account(user):
         c.execute('BEGIN IMMEDIATE')
         exists = c.execute('SELECT 1 FROM accounts WHERE username=? AND uid=?', (user['username'], uid)).fetchone()
         if not exists and user['role'] != 'admin':
-            count = c.execute('SELECT COUNT(*) FROM accounts WHERE username=?', (user['username'],)).fetchone()[0]
+            count = c.execute('SELECT COUNT(*) AS n FROM accounts WHERE username=?', (user['username'],)).fetchone()['n']
             if count >= 5:
                 return jsonify(error='Account limit reached: each user can save a maximum of 5 UIDs.'), 403
         c.execute('INSERT OR IGNORE INTO accounts(username,uid) VALUES(?,?)', (user['username'],uid))
