@@ -4,7 +4,9 @@ from pathlib import Path
 from flask import Flask, request, jsonify, session, send_from_directory
 
 ROOT = Path(__file__).resolve().parent
-DB_PATH = ROOT / 'likes_bot.db'
+# Vercel serverless functions have a read-only deployment filesystem.
+# /tmp is writable but ephemeral; use a persistent database service for production.
+DB_PATH = Path('/tmp/likes_bot.db') if os.getenv('VERCEL') else ROOT / 'likes_bot.db'
 API_BASE = os.getenv('LIKE_API_BASE', 'https://www.silent-codex-api.shop').rstrip('/')
 API_KEY = os.getenv('LIKE_API_KEY', 'ZESTY')
 ADMIN_USERNAME = os.getenv('ADMIN_USERNAME', 'SAMIR')

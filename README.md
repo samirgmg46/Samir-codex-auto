@@ -84,3 +84,19 @@ The file is imported into the owner's account list on first startup after `.env`
 - The automatic schedule runs only while Termux and this process remain alive. Android battery optimization may stop background processes; disable battery optimization for Termux if needed.
 - Keep `.env` and `likes_bot.db` private. Never upload `.env` or share your admin password/session secret.
 - The API endpoint/key are configurable with `LIKE_API_BASE` and `LIKE_API_KEY` in `.env`. Only use the likes API in ways permitted by the game and service provider.
+
+
+## Vercel deployment (dashboard/API routing fix)
+
+This ZIP adds `vercel.json` and `api/index.py` so Vercel forwards dashboard requests to the Flask app. In Vercel, set the project Root Directory to `AUTO` (if the repository contains the AUTO folder), then add these Environment Variables:
+
+- `ADMIN_USERNAME` = `SAMIR`
+- `ADMIN_PASSWORD` = a strong password you choose
+- `SESSION_SECRET` = a long random secret (keep it private)
+- `ADMIN_UID` = your admin UID
+- `LIKE_API_BASE` = `https://www.silent-codex-api.shop`
+- `LIKE_API_KEY` = your API key
+
+Redeploy after adding the variables. Do not upload a real `.env` file or share secrets.
+
+**Important Vercel limitation:** Vercel Functions are serverless. This project currently uses SQLite and an in-process 20-hour background thread; `/tmp` storage is temporary and the thread is not kept alive between invocations. Therefore this Vercel patch fixes API routing/login integration, but does NOT make account data durable or the 20-hour scheduler reliable on Vercel. For production, move SQLite data to a persistent database (such as managed Postgres) and run scheduled sends using a supported scheduled job/always-on worker. The Termux deployment continues to use the local SQLite database and scheduler.

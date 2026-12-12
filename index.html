@@ -40,7 +40,21 @@ button:hover{transform:translateY(-2px);box-shadow:0 8px 22px #ff673555,0 0 18px
 <div id="notice"></div></div></main>
 <script>
 const $=id=>document.getElementById(id);
-async function api(path,data,method='POST'){let r=await fetch(path,{method,headers:{'Content-Type':'application/json'},body:method==='GET'?undefined:JSON.stringify(data||{})});let j=await r.json();if(!r.ok)throw Error(j.error||'Request failed');return j}
+async function api(path,data,method='POST'){
+ let r;
+ try {
+  r=await fetch(path,{method,credentials:'same-origin',headers:{'Content-Type':'application/json','Accept':'application/json'},body:method==='GET'?undefined:JSON.stringify(data||{})});
+ } catch(e) { throw Error('Cannot reach the server. Check your internet connection and Vercel deployment.'); }
+ const raw=await r.text();
+ let j;
+ try { j=JSON.parse(raw); }
+ catch(e) {
+  const preview=raw.replace(/\\s+/g,' ').slice(0,180);
+  throw Error('Server returned HTML/non-JSON (HTTP '+r.status+'). Check Vercel Functions logs and API routing. '+preview);
+ }
+ if(!r.ok)throw Error(j.error||j.message||('Request failed (HTTP '+r.status+')'));
+ return j;
+}
 function esc(s){return String(s??'—').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
 async function login(){try{await api('/api/login',{username:$('lu').value,password:$('lp').value});await load()}catch(e){$('loginmsg').textContent=e.message}}
 async function logout(){await api('/api/logout',{});$('app').classList.add('hidden');$('login').classList.remove('hidden')}
