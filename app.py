@@ -1,0 +1,299 @@
+import os, json, time, sqlite3, hashlib, hmac, secrets, threading, urllib.parse, urllib.request
+from functools import wraps
+from pathlib import Path
+from flask import Flask, request, jsonify, session, send_from_directory
+
+ROOT = Path(__file__).resolve().parent
+# Vercel serverless functions have a read-only deployment filesystem.
+# /tmp is writable but ephemeral; use a persistent database service for production.
+DB_PATH = Path('/tmp/likes_bot.db') if os.getenv('VERCEL') else ROOT / 'likes_bot.db'
+API_BASE = os.getenv('LIKE_API_BASE', 'https://www.silent-codex-api.shop').rstrip('/')
+API_KEY = os.getenv('LIKE_API_KEY', 'ZESTY')
+ADMIN_USERNAME = os.getenv('ADMIN_USERNAME', 'SAMIR')
+ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', 'SAMIR')
+ADMIN_UID = os.getenv('ADMIN_UID', '3180550250')
+SECRET_KEY = os.getenv('SESSION_SECRET') or secrets.token_hex(32)
+app = Flask(__name__, static_folder=None)
+app.secret_key = SECRET_KEY
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=False, PERMANENT_SESSION_LIFETIME=86400)
+
+_db_lock = threading.RLock()
+_batch_lock = threading.Lock()
+
+def db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with _db_lock, db() as c:
+        c.executescript('''
+        CREATE TABLE IF NOT EXISTS users(username TEXT PRIMARY KEY, password_hash TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, role TEXT NOT NULL DEFAULT 'user');
+        CREATE TABLE IF NOT EXISTS accounts(username TEXT NOT NULL, uid TEXT NOT NULL, PRIMARY KEY(username, uid));
+        CREATE TABLE IF NOT EXISTS results(username TEXT NOT NULL, uid TEXT NOT NULL, sent_at INTEGER NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(username, uid));
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        ''')
+        if ADMIN_PASSWORD:
+            c.execute("INSERT OR IGNORE INTO users(username,password_hash,active,role) VALUES(?,?,1,'admin')", (ADMIN_USERNAME, hash_password(secrets.token_urlsafe(32))))
+            # Import comma-separated UIDs from accounts.txt into the owner's account list once.
+            marker = c.execute("SELECT value FROM settings WHERE key='accounts_txt_imported'").fetchone()
+            if not marker:
+                account_file = ROOT / 'accounts.txt'
+                if account_file.exists():
+                    raw = account_file.read_text(encoding='utf-8')
+                    for line in raw.splitlines():
+                        line = line.split('#', 1)[0]
+                        for uid in line.split(','):
+                            uid = uid.strip()
+                            if uid.isdigit(): c.execute('INSERT OR IGNORE INTO accounts(username,uid) VALUES(?,?)', (ADMIN_USERNAME, uid))
+                c.execute("INSERT INTO settings(key,value) VALUES('accounts_txt_imported','1')")
+
+def hash_password(password, salt=None):
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac('sha256', password.encode(), salt.encode(), 180000).hex()
+    return salt + '$' + digest
+
+def verify_password(password, stored):
+    try:
+        salt, digest = stored.split('$', 1)
+        candidate = hash_password(password, salt).split('$', 1)[1]
+        return hmac.compare_digest(candidate, digest)
+    except Exception:
+        return False
+
+def current_user():
+    username = session.get('username')
+    if not username: return None
+    with db() as c:
+        row = c.execute('SELECT username, role, active FROM users WHERE username=?', (username,)).fetchone()
+    if not row or not row['active']:
+        session.clear(); return None
+    return {'username': row['username'], 'role': row['role']}
+
+def login_required(fn):
+    @wraps(fn)
+    def wrapped(*args, **kwargs):
+        user = current_user()
+        if not user: return jsonify(error='Login required'), 401
+        return fn(user, *args, **kwargs)
+    return wrapped
+
+def admin_required(fn):
+    @wraps(fn)
+    def wrapped(user, *args, **kwargs):
+        if user['role'] != 'admin': return jsonify(error='Admin only'), 403
+        return fn(user, *args, **kwargs)
+    return wrapped
+
+def send_like(uid):
+    # Match the user's in-game /like request parameters.
+    url = API_BASE + '/like?' + urllib.parse.urlencode({
+        'uid': uid, 'server_name': 'BD', 'key': API_KEY
+    })
+    req = urllib.request.Request(url, headers={'User-Agent': 'Samir-Like-Bot/1.0'})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            raw = response.read().decode('utf-8', 'replace').strip()
+        data = json.loads(raw)
+        if isinstance(data, list): data = data[0] if data else {}
+        if not isinstance(data, dict): return {'ok': False, 'message': 'Unexpected API response'}
+        likes_given = data.get('LikesGivenByAPI', 'N/A')
+        out = {
+            'playernickname': data.get('playernickname') or data.get('PlayerNickname') or data.get('nickname') or data.get('Nickname') or 'N/A',
+            'uid': str(data.get('uid') or data.get('UID') or data.get('PlayerUID') or uid),
+            # The live likes API exposes the player's region as PlayerRegion.
+            'region': data.get('PlayerRegion') or data.get('playerRegion') or data.get('region') or data.get('Region') or 'N/A',
+            'LikesGivenByAPI': likes_given,
+            'LikesbeforeCommand': data.get('LikesbeforeCommand', 'N/A'),
+            'LikesafterCommand': data.get('LikesafterCommand', 'N/A'),
+            'status': data.get('status')
+        }
+        try:
+            out['ok'] = int(likes_given) > 0
+        except (TypeError, ValueError):
+            out['ok'] = False
+        if not out['ok']:
+            out['message'] = data.get('message') or data.get('error') or 'Today limit reached, try tomorrow'
+        return out
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode('utf-8', 'replace')
+        try:
+            payload = json.loads(raw)
+            if isinstance(payload, list): payload = payload[0] if payload else {}
+            return {'ok': False, 'status': payload.get('status'), 'message': payload.get('message') or payload.get('error') or raw or str(e)}
+        except Exception: return {'ok': False, 'message': raw or str(e)}
+    except Exception as e:
+        return {'ok': False, 'message': str(e)}
+
+def get_accounts(username):
+    with db() as c:
+        return [r['uid'] for r in c.execute('SELECT uid FROM accounts WHERE username=? ORDER BY rowid', (username,))]
+
+def sync_owner_accounts_txt(username):
+    # Keep the owner's plain-text UID backup in sync with the database.
+    # Other dashboard users keep their private UID lists in SQLite only.
+    if username != ADMIN_USERNAME:
+        return
+    uids = get_accounts(username)
+    account_file = ROOT / 'accounts.txt'
+    content = ','.join(uids) + ('\n' if uids else '')
+    temp_file = ROOT / 'accounts.txt.tmp'
+    temp_file.write_text(content, encoding='utf-8')
+    temp_file.replace(account_file)
+
+def save_result(username, uid, result):
+    with db() as c:
+        c.execute('INSERT INTO results(username,uid,sent_at,payload) VALUES(?,?,?,?) ON CONFLICT(username,uid) DO UPDATE SET sent_at=excluded.sent_at,payload=excluded.payload',
+                  (username, uid, int(time.time()), json.dumps(result, ensure_ascii=False)))
+
+def get_results(username):
+    with db() as c:
+        rows = c.execute('SELECT uid,sent_at,payload FROM results WHERE username=?', (username,)).fetchall()
+    return {r['uid']: {'time': r['sent_at'], **json.loads(r['payload'])} for r in rows}
+
+def run_batch(username):
+    if not _batch_lock.acquire(blocking=False):
+        return [{'ok': False, 'message': 'A batch is already running'}]
+    try:
+        uids = get_accounts(username)
+        output = []
+        for i, uid in enumerate(uids):
+            result = send_like(uid)
+            save_result(username, uid, result)
+            output.append({'uid': uid, **result})
+            if i < len(uids)-1: time.sleep(10)
+        return output
+    finally:
+        _batch_lock.release()
+
+def scheduled_worker():
+    # First run immediately after server startup, then every 20 hours.
+    while True:
+        try:
+            with db() as c:
+                users = c.execute("SELECT username FROM users WHERE active=1").fetchall()
+            for row in users:
+                name = row['username']
+                if get_accounts(name): run_batch(name)
+        except Exception as exc:
+            print('Scheduled batch error:', exc, flush=True)
+        time.sleep(20 * 60 * 60)
+
+@app.get('/')
+def home(): return send_from_directory(ROOT, 'index.html')
+@app.get('/api/health')
+def health(): return jsonify(ok=True, service='SAMIR LIKE BOT')
+@app.post('/api/login')
+def api_login():
+    body = request.get_json(silent=True) or {}
+    username, password = str(body.get('username','')).strip(), str(body.get('password',''))
+    if username == ADMIN_USERNAME and ADMIN_PASSWORD and hmac.compare_digest(password, ADMIN_PASSWORD):
+        with db() as c:
+            c.execute("INSERT OR IGNORE INTO users(username,password_hash,active,role) VALUES(?,?,1,'admin')", (ADMIN_USERNAME, hash_password(secrets.token_urlsafe(32))))
+        role = 'admin'
+    else:
+        with db() as c: row = c.execute('SELECT password_hash,active,role FROM users WHERE username=?', (username,)).fetchone()
+        if not row or not row['active'] or not verify_password(password, row['password_hash']): return jsonify(error='Invalid username or password'), 401
+        role = row['role']
+    session.clear(); session.permanent = True; session['username'] = username
+    return jsonify(ok=True, username=username, role=role)
+
+@app.post('/api/logout')
+def logout(): session.clear(); return jsonify(ok=True)
+
+@app.get('/api/me')
+@login_required
+def me(user):
+    return jsonify(username=user['username'], role=user['role'], admin_uid=ADMIN_UID if user['role']=='admin' else None,
+                   accounts=get_accounts(user['username']), results=get_results(user['username']))
+
+@app.post('/api/accounts/add')
+@login_required
+def add_account(user):
+    uid = str((request.get_json(silent=True) or {}).get('uid','')).strip()
+    if not uid.isdigit(): return jsonify(error='UID must contain digits only'), 400
+    with db() as c: c.execute('INSERT OR IGNORE INTO accounts(username,uid) VALUES(?,?)', (user['username'],uid))
+    sync_owner_accounts_txt(user['username'])
+    return jsonify(ok=True, accounts=get_accounts(user['username']))
+
+@app.get('/api/accounts/search')
+@login_required
+def search_accounts(user):
+    query = str(request.args.get('uid', '')).strip()
+    if not query:
+        return jsonify(accounts=get_accounts(user['username']), results=get_results(user['username']))
+    if not query.isdigit():
+        return jsonify(error='UID search must contain digits only'), 400
+    with db() as c:
+        rows = c.execute(
+            'SELECT uid FROM accounts WHERE username=? AND uid LIKE ? ORDER BY rowid',
+            (user['username'], '%' + query + '%')
+        ).fetchall()
+    matches = [row['uid'] for row in rows]
+    all_results = get_results(user['username'])
+    return jsonify(accounts=matches, results={uid: all_results[uid] for uid in matches if uid in all_results})
+
+
+@app.post('/api/accounts/remove')
+@login_required
+def remove_account(user):
+    uid = str((request.get_json(silent=True) or {}).get('uid','')).strip()
+    with db() as c:
+        c.execute('DELETE FROM accounts WHERE username=? AND uid=?', (user['username'],uid))
+        c.execute('DELETE FROM results WHERE username=? AND uid=?', (user['username'],uid))
+    sync_owner_accounts_txt(user['username'])
+    return jsonify(ok=True, accounts=get_accounts(user['username']))
+
+@app.post('/api/send')
+@login_required
+def manual_send(user):
+    uid = str((request.get_json(silent=True) or {}).get('uid','')).strip()
+    if not uid.isdigit(): return jsonify(error='UID must contain digits only'), 400
+    result = send_like(uid); save_result(user['username'], uid, result)
+    return jsonify(result)
+
+@app.post('/api/run-now')
+@login_required
+def run_now(user): return jsonify(results=run_batch(user['username']))
+
+@app.get('/api/admin/users')
+@login_required
+@admin_required
+def admin_users(user):
+    with db() as c: rows = c.execute("SELECT username,active FROM users WHERE role='user' ORDER BY username").fetchall()
+    return jsonify(users=[{'username':r['username'],'active':bool(r['active'])} for r in rows])
+
+@app.post('/api/admin/users/create')
+@login_required
+@admin_required
+def create_user(user):
+    body = request.get_json(silent=True) or {}; name = str(body.get('username','')).strip(); password = str(body.get('password',''))
+    if not name or len(name)>32 or not name.replace('_','').isalnum(): return jsonify(error='Username must be 1-32 letters, numbers or underscores'),400
+    if len(password)<8: return jsonify(error='Password must be at least 8 characters'),400
+    try:
+        with db() as c: c.execute("INSERT INTO users(username,password_hash,active,role) VALUES(?,?,1,'user')", (name,hash_password(password)))
+    except sqlite3.IntegrityError: return jsonify(error='Username already exists'),409
+    return jsonify(ok=True, username=name)
+
+@app.post('/api/admin/users/toggle')
+@login_required
+@admin_required
+def toggle_user(user):
+    name = str((request.get_json(silent=True) or {}).get('username',''))
+    with db() as c:
+        row = c.execute("SELECT active FROM users WHERE username=? AND role='user'",(name,)).fetchone()
+        if not row: return jsonify(error='User not found'),404
+        active = 0 if row['active'] else 1
+        c.execute('UPDATE users SET active=? WHERE username=?',(active,name))
+    return jsonify(ok=True, active=bool(active))
+
+if __name__ == '__main__':
+    init_db()
+    if not ADMIN_PASSWORD:
+        print('WARNING: Set ADMIN_PASSWORD before using the dashboard.', flush=True)
+    # Avoid starting duplicate schedulers under Flask's debug reloader.
+    if os.getenv('WERKZEUG_RUN_MAIN') == 'true' or not app.debug:
+        threading.Thread(target=scheduled_worker, daemon=True, name='likes-scheduler').start()
+    host = os.getenv('HOST', '0.0.0.0'); port = int(os.getenv('PORT', '5004'))
+    print(f'SAMIR LIKE BOT running at http://{host}:{port}', flush=True)
+    app.run(host=host, port=port, debug=False, threaded=True)
