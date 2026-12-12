@@ -17,6 +17,8 @@ app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax',
                   SESSION_COOKIE_SECURE=bool(os.getenv('VERCEL')), PERMANENT_SESSION_LIFETIME=86400)
 _db_lock = threading.RLock()
 _batch_lock = threading.Lock()
+_db_initialized = False
+_db_init_lock = threading.Lock()
 
 # Neon PostgreSQL is used when DATABASE_URL is configured. SQLite remains the
 # local/Termux fallback. The adapter keeps the existing route code compatible.
@@ -141,6 +143,17 @@ def init_db():
                             uid = uid.strip()
                             if uid.isdigit(): c.execute('INSERT OR IGNORE INTO accounts(username,uid) VALUES(?,?)', (ADMIN_USERNAME, uid))
                 c.execute("INSERT INTO settings(key,value) VALUES('accounts_txt_imported','1')")
+
+def ensure_db_initialized():
+    """Initialize tables once per warm process, on the first database request."""
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _db_init_lock:
+        if _db_initialized:
+            return
+        init_db()
+        _db_initialized = True
 
 def hash_password(password, salt=None):
     salt = salt or secrets.token_hex(16)
@@ -273,10 +286,43 @@ def scheduled_worker():
             print('Scheduled batch error:', exc, flush=True)
         time.sleep(20 * 60 * 60)
 
+@app.before_request
+def initialize_api_database():
+    # Do not block the homepage on a database outage. API routes require the DB.
+    if request.path.startswith('/api/'):
+        try:
+            ensure_db_initialized()
+        except Exception:
+            app.logger.exception('Database initialization failed')
+            return jsonify(ok=False, error='Database initialization failed. Check the Vercel function logs and DATABASE_URL setting.'), 503
+
 @app.get('/')
-def home(): return send_from_directory(ROOT, 'index.html')
+def home():
+    return send_from_directory(ROOT, 'index.html')
+
+@app.get('/healthz')
+def healthz():
+    return jsonify(ok=True, service='SAMIR LIKE BOT')
+
 @app.get('/api/health')
-def health(): return jsonify(ok=True, service='SAMIR LIKE BOT', database='postgresql' if DATABASE_URL else 'sqlite')
+def health():
+    try:
+        ensure_db_initialized()
+        with db() as c:
+            c.execute('SELECT 1').fetchone()
+        return jsonify(
+            ok=True,
+            service='SAMIR LIKE BOT',
+            database='postgresql' if DATABASE_URL else 'sqlite',
+            persistent=bool(DATABASE_URL),
+        )
+    except Exception:
+        app.logger.exception('Health check failed')
+        return jsonify(
+            ok=False,
+            service='SAMIR LIKE BOT',
+            error='Database connection failed. Check the Vercel function logs and DATABASE_URL setting.'
+        ), 503
 @app.post('/api/login')
 def api_login():
     body = request.get_json(silent=True) or {}
@@ -391,7 +437,7 @@ def toggle_user(user):
     return jsonify(ok=True, active=bool(active))
 
 if __name__ == '__main__':
-    init_db()
+    ensure_db_initialized()
     if not ADMIN_PASSWORD:
         print('WARNING: Set ADMIN_PASSWORD before using the dashboard.', flush=True)
     # Avoid starting duplicate schedulers under Flask's debug reloader.
