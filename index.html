@@ -66,7 +66,37 @@ async function searchAccounts(){const q=$('searchuid').value.trim();if(!q){await
 async function clearSearch(){$('searchuid').value='';$('searchmsg').textContent='';await refresh()}
 async function addAccount(){try{await api('/api/accounts/add',{uid:$('newuid').value});$('newuid').value='';await refresh()}catch(e){alert(e.message)}}
 async function removeAccount(uid){try{await api('/api/accounts/remove',{uid});await refresh()}catch(e){alert(e.message)}}
-async function runNow(){const btn=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Send all now');if(btn&&btn.disabled)return;try{if(btn)btn.disabled=true;$('notice').textContent='Preparing to send…';const accountData=await api('/api/me',null,'GET');const uids=Array.isArray(accountData.accounts)?accountData.accounts:[];if(!uids.length){$('notice').textContent='No saved UIDs. Add accounts first.';return;}let succeeded=0,failed=0,processed=0;for(const uid of uids){$('notice').textContent=`Sending ${processed+1}/${uids.length} · UID ${uid}. Please keep this page open and do not refresh.`;try{const result=await api('/api/send',{uid});if(result.ok===true)succeeded++;else failed++;}catch(err){failed++;console.error('Send failed for UID '+uid,err);}processed++;if(processed%3===0||processed===uids.length){await refresh();}}$('notice').textContent=`Finished: ${processed}/${uids.length} accounts checked · ${succeeded} successful · ${failed} not sent. Saved UIDs were kept.`;await refresh();}catch(e){$('notice').textContent='Batch stopped: '+e.message+' Your saved UIDs were not intentionally removed.';}finally{if(btn)btn.disabled=false;}}
+async function runNow(){
+ const btn=Array.from(document.querySelectorAll('button')).find(b=>b.textContent.trim()==='Send all now');
+ if(btn&&btn.disabled)return;
+ let succeeded=0,failed=0,processed=0;
+ try{
+  if(btn)btn.disabled=true;
+  $('notice').textContent='Loading saved accounts…';
+  const accountData=await api('/api/me',null,'GET');
+  const uids=Array.isArray(accountData.accounts)?accountData.accounts:[];
+  if(!uids.length){$('notice').textContent='No saved UIDs. Add accounts first.';return;}
+  for(const uid of uids){
+   $('notice').textContent=`Sending ${processed+1}/${uids.length} · UID ${uid}. Keep this page open until the batch finishes.`;
+   try{
+    const result=await api('/api/send',{uid});
+    if(result.ok===true)succeeded++;else failed++;
+   }catch(err){
+    failed++;
+    console.error('Send failed for UID '+uid,err);
+   }
+   processed++;
+   // Refresh after every UID so completed results appear immediately.
+   try{await refresh();}catch(refreshError){console.error('Refresh failed',refreshError);}
+  }
+  $('notice').textContent=`Finished: ${processed}/${uids.length} accounts checked · ${succeeded} successful · ${failed} not sent. Saved UIDs were kept.`;
+  await refresh();
+ }catch(e){
+  $('notice').textContent=`Batch stopped after ${processed} account(s): ${e.message}. Saved UIDs were kept; tap Send all now to retry the remaining accounts.`;
+ }finally{
+  if(btn)btn.disabled=false;
+ }
+}
 async function manualSend(){try{let d=await api('/api/send',{uid:$('manualuid').value});$('manualresult').innerHTML=chatResult(d)}catch(e){$('manualresult').textContent=e.message}}
 async function createUser(){try{let d=await api('/api/admin/users/create',{username:$('newuser').value,password:$('newpass').value});$('notice').textContent='Created user '+d.username;$('newuser').value='';$('newpass').value='';loadUsers()}catch(e){alert(e.message)}}
 async function loadUsers(){try{let d=await api('/api/admin/users',null,'GET');$('users').innerHTML='<h3>Users</h3>'+d.users.map(u=>`<div class="account">${esc(u.username)} · ${u.active?'Active':'Disabled'} <button onclick="toggleUser('${esc(u.username)}')">Toggle</button></div>`).join('')}catch(e){}}
