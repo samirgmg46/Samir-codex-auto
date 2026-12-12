@@ -12,7 +12,8 @@ API_KEY = os.getenv('LIKE_API_KEY', 'ZESTY')
 ADMIN_USERNAME = os.getenv('ADMIN_USERNAME', 'SAMIR')
 ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', 'SAMIR')
 ADMIN_UID = os.getenv('ADMIN_UID', '3180550250')
-SECRET_KEY = os.getenv('SESSION_SECRET') or secrets.token_hex(32)
+# Keep sessions stable across Vercel serverless instances. Set SESSION_SECRET in Vercel for best security.
+SECRET_KEY = os.getenv('SESSION_SECRET') or hashlib.sha256(('SAMIR-LIKE-BOT:' + ADMIN_PASSWORD).encode()).hexdigest()
 app = Flask(__name__, static_folder=None)
 app.secret_key = SECRET_KEY
 app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=False, PERMANENT_SESSION_LIFETIME=86400)
@@ -130,9 +131,9 @@ def get_accounts(username):
         return [r['uid'] for r in c.execute('SELECT uid FROM accounts WHERE username=? ORDER BY rowid', (username,))]
 
 def sync_owner_accounts_txt(username):
-    # Keep the owner's plain-text UID backup in sync with the database.
-    # Other dashboard users keep their private UID lists in SQLite only.
-    if username != ADMIN_USERNAME:
+    # Vercel deployment files are read-only. Never try to rewrite accounts.txt there.
+    # On Vercel, account writes belong in the database only.
+    if username != ADMIN_USERNAME or os.getenv('VERCEL'):
         return
     uids = get_accounts(username)
     account_file = ROOT / 'accounts.txt'
@@ -212,9 +213,18 @@ def me(user):
 def add_account(user):
     uid = str((request.get_json(silent=True) or {}).get('uid','')).strip()
     if not uid.isdigit(): return jsonify(error='UID must contain digits only'), 400
-    with db() as c: c.execute('INSERT OR IGNORE INTO accounts(username,uid) VALUES(?,?)', (user['username'],uid))
+    with db() as c:
+        # Enforce the five-account limit for normal users on the server.
+        # Admin accounts are not subject to this user limit.
+        c.execute('BEGIN IMMEDIATE')
+        exists = c.execute('SELECT 1 FROM accounts WHERE username=? AND uid=?', (user['username'], uid)).fetchone()
+        if not exists and user['role'] != 'admin':
+            count = c.execute('SELECT COUNT(*) FROM accounts WHERE username=?', (user['username'],)).fetchone()[0]
+            if count >= 5:
+                return jsonify(error='Account limit reached: each user can save a maximum of 5 UIDs.'), 403
+        c.execute('INSERT OR IGNORE INTO accounts(username,uid) VALUES(?,?)', (user['username'],uid))
     sync_owner_accounts_txt(user['username'])
-    return jsonify(ok=True, accounts=get_accounts(user['username']))
+    return jsonify(ok=True, accounts=get_accounts(user['username']), account_limit=None if user['role']=='admin' else 5)
 
 @app.get('/api/accounts/search')
 @login_required
